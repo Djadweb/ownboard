@@ -105,6 +105,7 @@ tailscale funnel --bg --https=8443 3000
 - **Sync view** (on by default): every device shares pan/zoom. Turn it off to navigate independently.
 - **Full screen**: browser fullscreen on desktop; on phones the canvas already fills the app and never rotates. Add to the Home Screen for a chrome-free window.
 - **Right-drag**: pans the canvas; the right-click context menu is suppressed on the canvas (text fields keep their native menu).
+- **Hover draw**: turn it on in the menu, then glide on a trackpad/mouse with **no click held** to draw freehand (the pen tool is selected for you). Click, leave the canvas, press `Esc`, or toggle it off to end the stroke — it is saved as a single undoable stroke. Note browsers cannot distinguish finger-glide contact from ordinary mouse hover, so this is an explicit toggle.
 - **Scenes & folders**: opens the server-side dashboard; the scene you are in stays at the top.
 
 The app shell is never cached (`no-store`), so a reload always picks up the latest build. Immutable hashed assets are cached for a year.
@@ -216,7 +217,7 @@ npm run test:browser # real-browser test (needs a running server)
 
 `npm test` starts temporary servers and verifies delta sync, persistence, library/folder CRUD, encrypted storage with legacy migration and restart survival, MCP tools, and access-code protection.
 
-`npm run test:browser` drives an installed Chrome/Edge against a running server. Set `BROWSER_PATH` if it cannot find one and `BASE_URL` to change the target. It covers live drawing sync (including freehand append deltas and the IndexedDB reopen cache), view sync, the right-click guard + right-drag pan, the scenes dashboard on desktop and phone, and desktop fullscreen.
+`npm run test:browser` drives an installed Chrome/Edge against a running server. Set `BROWSER_PATH` if it cannot find one and `BASE_URL` to change the target. It covers live drawing sync (including freehand append deltas and the IndexedDB reopen cache), hover draw, view sync, the right-click guard + right-drag pan, the scenes dashboard on desktop and phone, and desktop fullscreen.
 
 CI (GitHub Actions) runs `npm ci`, `npm run build`, and `npm test` on every push.
 
