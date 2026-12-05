@@ -1,0 +1,465 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: #fff;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.app {
+  height: 100dvh;
+}
+
+.canvas {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  /* Keep Excalidraw's own UI clear of notches/status bars when installed. */
+  padding-top: env(safe-area-inset-top);
+  padding-right: env(safe-area-inset-right);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+}
+
+.canvas > div {
+  height: 100% !important;
+}
+
+.app.panning canvas {
+  cursor: grabbing !important;
+}
+
+.canvas canvas {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+#__rightclick-overlay {
+  pointer-events: auto;
+}
+
+/* --- Ownboard controls inside Excalidraw's main menu ------------------- */
+
+.menu-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 4px 8px;
+}
+
+.menu-brand-mark {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: #6965db;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.menu-brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.menu-brand-text strong {
+  font-size: 14px;
+}
+
+.menu-brand-text small {
+  color: #92929d;
+  font-size: 11px;
+}
+
+.menu-status-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  color: #55555f;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.menu-saved {
+  color: #92929d;
+}
+
+.dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #adb5bd;
+}
+
+.dot.live {
+  background: #2f9e44;
+  box-shadow: 0 0 0 3px #d3f9d8;
+}
+
+.dot.connecting {
+  background: #f08c00;
+  box-shadow: 0 0 0 3px #fff3bf;
+}
+
+.dot.offline {
+  background: #e03131;
+  box-shadow: 0 0 0 3px #ffe3e3;
+}
+
+.menu-field-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+}
+
+.menu-label {
+  flex: none;
+  width: 40px;
+  color: #70707b;
+  font-size: 12px;
+}
+
+.menu-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid #dcdce2;
+  border-radius: 7px;
+  background: #fff;
+  color: #1b1b1f;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.menu-input-room {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.menu-input:focus {
+  border-color: #6965db;
+  box-shadow: 0 0 0 2px #e5e3ff;
+}
+
+.menu-mini-btn {
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid #dcdce2;
+  border-radius: 7px;
+  background: #fff;
+  color: #2b2b33;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.menu-mini-btn:hover {
+  background: #f2f2f6;
+}
+
+/* --- Scenes & folders dashboard ---------------------------------------- */
+
+.library-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgb(27 27 31 / 45%);
+}
+
+.library-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(920px, 100%);
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 24px 64px rgb(0 0 0 / 30%);
+}
+
+.library-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: calc(14px + env(safe-area-inset-top)) 18px 10px 20px;
+  border-bottom: 1px solid #ececf1;
+}
+
+.library-header h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.library-close {
+  width: 32px;
+  height: 32px;
+  border: 1px solid #dcdce2;
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.library-body {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  min-height: 0;
+}
+
+.library-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border-right: 1px solid #ececf1;
+  overflow-y: auto;
+}
+
+.library-folder-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #2b2b33;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.library-folder-btn span {
+  color: #92929d;
+  font-size: 11px;
+}
+
+.library-folder-btn:hover {
+  background: #f2f2f6;
+}
+
+.library-folder-btn.active {
+  background: #f1f0ff;
+  color: #5854c9;
+  font-weight: 600;
+}
+
+.library-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.library-folder-row .library-folder-btn {
+  flex: 1;
+  min-width: 0;
+}
+
+.library-scenes {
+  min-width: 0;
+  padding: 12px 16px 16px;
+  overflow-y: auto;
+}
+
+.library-new-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.library-input,
+.library-rename-input,
+.library-move-select {
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid #dcdce2;
+  border-radius: 7px;
+  background: #fff;
+  color: #1b1b1f;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.library-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.library-input:focus,
+.library-rename-input:focus,
+.library-move-select:focus {
+  border-color: #6965db;
+  box-shadow: 0 0 0 2px #e5e3ff;
+}
+
+.library-add-btn,
+.library-open-btn {
+  flex: none;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid #dcdce2;
+  border-radius: 7px;
+  background: #fff;
+  color: #2b2b33;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.library-add-btn.primary,
+.library-open-btn {
+  border-color: #6965db;
+  background: #6965db;
+  color: #fff;
+}
+
+.library-add-btn:hover,
+.library-open-btn:hover {
+  background: #5854c9;
+}
+
+.library-icon-btn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.library-icon-btn:hover:not(:disabled) {
+  background: #f2f2f6;
+}
+
+.library-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.library-list {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.library-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 6px;
+  border-bottom: 1px solid #f0f0f4;
+  flex-wrap: wrap;
+}
+
+.library-scene-name {
+  font-weight: 600;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.library-scene-name-input {
+  width: 180px;
+  font-weight: 600;
+}
+
+.library-meta {
+  color: #92929d;
+  font-size: 12px;
+}
+
+.library-current {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #d3f9d8;
+  color: #2b8a3e;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.library-move-select {
+  margin-left: auto;
+  max-width: 150px;
+}
+
+.library-muted {
+  margin: 18px 4px;
+  color: #92929d;
+  font-size: 13px;
+}
+
+.library-folders .library-new-row {
+  margin-top: auto;
+  padding-top: 12px;
+}
+
+@media (max-width: 760px) {
+  .library-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+
+  .library-folders {
+    border-right: 0;
+    border-bottom: 1px solid #ececf1;
+    overflow: visible;
+  }
+
+  .library-scenes {
+    overflow: visible;
+  }
+}
+
+/* --- Toast -------------------------------------------------------------- */
+
+.toast {
+  position: fixed;
+  bottom: calc(24px + env(safe-area-inset-bottom));
+  left: 50%;
+  z-index: 20;
+  max-width: calc(100vw - 32px);
+  padding: 10px 16px;
+  transform: translateX(-50%);
+  border-radius: 10px;
+  background: #1b1b1f;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 22%);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: center;
+  white-space: normal;
+}

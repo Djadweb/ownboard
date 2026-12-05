@@ -1,0 +1,50 @@
+{
+  "name": "ownboard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Ownboard — a self-hosted, real-time Excalidraw canvas with scenes, folders, encryption, and an MCP server for AI agents.",
+  "license": "MIT",
+  "keywords": [
+    "excalidraw",
+    "whiteboard",
+    "canvas",
+    "tailscale",
+    "self-hosted",
+    "mcp",
+    "collaboration"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c cyan,magenta \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:server": "node --watch server/index.mjs",
+    "dev:client": "vite",
+    "build": "tsc --noEmit && vite build",
+    "start": "node server/index.mjs",
+    "test": "node scripts/smoke-test.mjs && node scripts/library-mcp-test.mjs",
+    "test:browser": "node scripts/browser-e2e.mjs"
+  },
+  "dependencies": {
+    "@excalidraw/excalidraw": "^0.18.1",
+    "compression": "^1.8.2",
+    "express": "^4.21.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.15.3",
+    "@types/react": "^18.3.20",
+    "@types/react-dom": "^18.3.6",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "playwright-core": "^1.65.2",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vite-plugin-static-copy": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

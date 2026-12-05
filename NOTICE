@@ -1,0 +1,25 @@
+Ownboard
+========
+
+Ownboard is a self-hosted whiteboard built on the open-source Excalidraw editor.
+
+Third-party notices
+-------------------
+
+Excalidraw
+  The editor is provided by the @excalidraw/excalidraw npm package.
+  License: MIT
+  Copyright (c) 2020 Excalidraw
+  https://github.com/excalidraw/excalidraw
+
+Bundled fonts
+  Excalifont, Virgil, Nunito, Assistant, Cascadia Code, Comic Shanns,
+  Lilita One, Liberation Sans, and Xiaolai are distributed under the
+  SIL Open Font License, Version 1.1.
+  https://scripts.sil.org/OFL
+
+Trademarks
+----------
+
+Excalidraw is a trademark of its respective owners. Ownboard is an independent
+project and is not affiliated with, sponsored by, or endorsed by Excalidraw.

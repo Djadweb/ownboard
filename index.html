@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#6965db" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Ownboard" />
+    <meta
+      name="description"
+      content="Ownboard — a private, real-time canvas saved on your own machine."
+    />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <link rel="apple-touch-icon" href="/icons/icon-180.png" />
+    <title>Ownboard — private real-time canvas</title>
+    <script>
+      // Tell Excalidraw where its static assets are served from (copied by vite-plugin-static-copy).
+      window.EXCALIDRAW_ASSET_PATH = "/";
+
+      // Right-click guard: runs before any app/editor code, at window capture,
+      // because Chromium/WebKit decide the native canvas menu ("Save Image As…")
+      // very early and ancestor handlers alone can be too late. Right-drag pan
+      // still works (it is driven from pointerdown in the app).
+      (function () {
+        var blocked = 0;
+        window.__rightClickBlocked = 0;
+        function insideApp(target) {
+          if (!target || !target.closest) {
+            return target === document.documentElement || target === document.body;
+          }
+          if (target.closest("input, textarea, [contenteditable='true'], [contenteditable='']")) {
+            return false; // keep copy/paste menus in text fields
+          }
+          return !!(target.closest("canvas") || target.closest(".excalidraw") || target.closest(".excalidraw__canvas-wrapper") || target.closest("#root"));
+        }
+        var IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform) || /Mac OS X/.test(navigator.userAgent);
+        function isMenuGesture(event) {
+          // Right button, plus macOS Ctrl+click (which browsers treat as a
+          // context-menu gesture with button 0).
+          return event.button === 2 || (IS_MAC && event.ctrlKey && event.button === 0);
+        }
+        function kill(event) {
+          const menuRequest = event.type === "contextmenu" || isMenuGesture(event);
+          if (menuRequest && insideApp(event.target)) {
+            event.preventDefault();
+            window.__rightClickBlocked = ++blocked;
+            if (event.type === "contextmenu") removeOverlay(0);
+            // Keep pointerdown propagating: the app's right-drag pan is driven
+            // from it, and its own capture handler stops it reaching Excalidraw.
+            if (event.type !== "pointerdown") {
+              if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+              event.stopPropagation();
+            }
+            return false;
+          }
+          return true;
+        }
+        // Last-resort layer for browsers that ignore canvas prevention:
+        // during a right-button press, a transparent full-screen div becomes
+        // the hit target, so the browser sees a plain div (no canvas/image
+        // menu). The app keeps its pointer capture, so right-drag pan works.
+        var overlay = null;
+        var overlayTimer = null;
+        function removeOverlay(delay) {
+          if (overlayTimer) clearTimeout(overlayTimer);
+          overlayTimer = setTimeout(function () {
+            if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+            overlay = null;
+            overlayTimer = null;
+          }, delay || 0);
+        }
+        function addOverlay() {
+          if (overlay) return;
+          overlay = document.createElement("div");
+          overlay.id = "__rightclick-overlay";
+          overlay.setAttribute("aria-hidden", "true");
+          overlay.style.cssText =
+            "position:fixed;inset:0;z-index:2147483647;background:transparent;" +
+            "cursor:grabbing;-webkit-user-select:none;user-select:none;";
+          overlay.oncontextmenu = function (event) {
+            event.preventDefault();
+            window.__rightClickBlocked = ++blocked;
+            removeOverlay(0);
+            return false;
+          };
+          overlay.onmousedown = function (event) {
+            if (isMenuGesture(event)) event.preventDefault();
+          };
+          overlay.onpointerdown = function (event) {
+            if (isMenuGesture(event)) event.preventDefault();
+          };
+          overlay.onmouseup = function () {
+            removeOverlay(120);
+          };
+          overlay.onpointerup = function () {
+            removeOverlay(120);
+          };
+          document.documentElement.appendChild(overlay);
+        }
+        window.addEventListener(
+          "pointerdown",
+          function (event) {
+            if (isMenuGesture(event) && insideApp(event.target)) {
+              addOverlay();
+            } else if (!isMenuGesture(event)) {
+              removeOverlay(0); // never let a stale overlay swallow a left click
+            }
+          },
+          true,
+        );
+        window.addEventListener("pointerup", function () {
+          if (overlay) removeOverlay(120);
+        }, true);
+        window.addEventListener("mouseup", function () {
+          if (overlay) removeOverlay(120);
+        }, true);
+        window.addEventListener("blur", function () {
+          removeOverlay(0);
+        });
+
+        window.addEventListener("pointerdown", kill, true);
+        window.addEventListener("mousedown", kill, true);
+        window.addEventListener("contextmenu", kill, true);
+        window.addEventListener("mouseup", kill, true);
+        window.addEventListener("auxclick", kill, true);
+
+        // The classic, most reliable fix: an inline handler on the canvas
+        // itself that returns false. Re-applied if the editor remounts canvases.
+        function hardenCanvases() {
+          document.querySelectorAll("canvas").forEach(function (canvas) {
+            if (canvas.__rightClickHardened) return;
+            canvas.__rightClickHardened = true;
+            canvas.oncontextmenu = function (event) {
+              event.preventDefault();
+              window.__rightClickBlocked = ++blocked;
+              return false;
+            };
+          });
+        }
+        var observer = new MutationObserver(hardenCanvases);
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", hardenCanvases);
+        } else {
+          hardenCanvases();
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
