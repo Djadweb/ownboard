@@ -132,6 +132,13 @@ export default function App() {
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [viewSync, setViewSync] = useState(true);
+  const [hoverDraw, setHoverDraw] = useState(() => {
+    try {
+      return localStorage.getItem("ownboard:hoverDraw") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [code] = useState(readCode);
 
@@ -148,6 +155,14 @@ export default function App() {
     scrollY: number;
     zoom: number;
   } | null>(null);
+  const hoverStrokeRef = useRef<{
+    id: string;
+    lastX: number;
+    lastY: number;
+    lastTime: number;
+  } | null>(null);
+  const excalRef = useRef<ExcalidrawModule | null>(null);
+  excalRef.current = excal;
 
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [folders, setFolders] = useState<LibraryFolder[]>([]);
@@ -435,7 +450,7 @@ export default function App() {
     setIsPanning(true);
   };
 
-  const handleCanvasPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+  const handleRightPanMove = (event: ReactPointerEvent<HTMLElement>) => {
     const pan = panRef.current;
     if (!pan || event.pointerId !== pan.pointerId || !apiRef.current) return;
     apiRef.current.updateScene({
@@ -458,6 +473,198 @@ export default function App() {
       // already released
     }
   };
+
+  // --- Hover draw: glide on a trackpad/mouse (no click) to draw ------------
+  // Browsers can't distinguish finger-glide contact from ordinary mouse
+  // hover, so this is a toggle: while on (and the freedraw tool is active),
+  // unpressed pointer movement over the canvas extends a freehand stroke.
+  // Any real press, leaving the canvas, Esc, or toggling off ends the stroke
+  // as a single undoable step.
+
+  const endHoverStroke = useCallback(() => {
+    const stroke = hoverStrokeRef.current;
+    hoverStrokeRef.current = null;
+    const api = apiRef.current;
+    const runtime = excalRef.current;
+    if (!stroke || !api) return;
+    const elements = api.getSceneElementsIncludingDeleted();
+    if (!elements.some((element) => element.id === stroke.id)) return;
+    api.updateScene({
+      elements: elements.map((element) =>
+        element.id === stroke.id
+          ? {
+              ...element,
+              version: element.version + 1,
+              versionNonce: Math.floor(Math.random() * 2147483647),
+              updated: Date.now(),
+            }
+          : element,
+      ) as never,
+      captureUpdate: (runtime?.CaptureUpdateAction.IMMEDIATELY ?? "immediately") as never,
+    });
+  }, []);
+
+  const handleHoverDrawMove = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!hoverDraw || event.pointerType === "touch") return;
+    const api = apiRef.current;
+    const runtime = excalRef.current;
+    if (!api || !runtime) return;
+
+    if (
+      event.buttons !== 0 ||
+      !isCanvasTarget(event.target) ||
+      api.getAppState().activeTool.type !== "freedraw"
+    ) {
+      endHoverStroke();
+      return;
+    }
+
+    const scenePoint = runtime.viewportCoordsToSceneCoords(
+      { clientX: event.clientX, clientY: event.clientY },
+      api.getAppState(),
+    );
+
+    if (!hoverStrokeRef.current) {
+      try {
+        const appState = api.getAppState() as any;
+        // NOTE: convertToExcalidrawElements expects a COMPLETE freedraw
+        // element; a partial skeleton yields a hollow element (no version,
+        // no stroke color). Build a full one, then normalize via restore.
+        const template = {
+          id: crypto.randomUUID(),
+          type: "freedraw",
+          x: scenePoint.x,
+          y: scenePoint.y,
+          width: 1,
+          height: 1,
+          angle: 0,
+          strokeColor: appState.currentItemStrokeColor || "#1b1b1f",
+          backgroundColor: appState.currentItemBackgroundColor || "transparent",
+          fillStyle: appState.currentItemFillStyle || "solid",
+          strokeWidth: appState.currentItemStrokeWidth || 2,
+          strokeStyle: appState.currentItemStrokeStyle || "solid",
+          roughness: appState.currentItemRoughness ?? 1,
+          opacity: appState.currentItemOpacity ?? 100,
+          groupIds: [],
+          frameId: null,
+          roundness: null,
+          seed: Math.floor(Math.random() * 2147483647),
+          version: 1,
+          versionNonce: Math.floor(Math.random() * 2147483647),
+          isDeleted: false,
+          boundElements: null,
+          updated: Date.now(),
+          link: null,
+          locked: false,
+          points: [
+            [0, 0],
+            [0.1, 0.1],
+          ],
+          pressures: [0.5, 0.5],
+          simulatePressure: true,
+          lastCommittedPoint: null,
+        };
+        const [created] = runtime.restoreElements(
+          [template] as any,
+          api.getSceneElementsIncludingDeleted(),
+        ) as any[];
+        if (!created) return;
+        hoverStrokeRef.current = {
+          id: created.id,
+          lastX: scenePoint.x,
+          lastY: scenePoint.y,
+          lastTime: performance.now(),
+        };
+        api.updateScene({
+          elements: [...api.getSceneElementsIncludingDeleted(), created] as never,
+          captureUpdate: (runtime.CaptureUpdateAction.EVENTUALLY ?? "eventually") as never,
+        });
+      } catch (error) {
+        console.error("[hover] stroke creation failed:", error);
+        hoverStrokeRef.current = null;
+      }
+      return;
+    }
+
+    const stroke = hoverStrokeRef.current;
+    const dist = Math.hypot(scenePoint.x - stroke.lastX, scenePoint.y - stroke.lastY);
+    if (dist < 1.5) return;
+    const now = performance.now();
+    const pressure = Math.min(0.65, Math.max(0.15, 0.65 - (dist / Math.max(1, now - stroke.lastTime)) * 0.05));
+
+    const elements = api.getSceneElementsIncludingDeleted();
+    const current = elements.find((element) => element.id === stroke.id) as any;
+    if (!current || current.isDeleted) {
+      hoverStrokeRef.current = null;
+      return;
+    }
+    const rawPoints = [...current.points, [scenePoint.x - current.x, scenePoint.y - current.y]];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [px, py] of rawPoints as Array<[number, number]>) {
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    const points = rawPoints.map(
+      ([px, py]) => [px - minX, py - minY] as [number, number],
+    );
+    const updated = {
+      ...current,
+      x: current.x + minX,
+      y: current.y + minY,
+      width: maxX - minX || 1,
+      height: maxY - minY || 1,
+      points,
+      pressures: [...(current.pressures || []), pressure],
+      version: current.version + 1,
+      versionNonce: Math.floor(Math.random() * 2147483647),
+      updated: Date.now(),
+    };
+    api.updateScene({
+      elements: elements.map((element) =>
+        element.id === stroke.id ? updated : element,
+      ) as never,
+      captureUpdate: (runtime.CaptureUpdateAction.EVENTUALLY ?? "eventually") as never,
+    });
+    stroke.lastX = scenePoint.x;
+    stroke.lastY = scenePoint.y;
+    stroke.lastTime = now;
+  };
+
+  const handleCanvasPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+    handleRightPanMove(event);
+    handleHoverDrawMove(event);
+  };
+
+  const toggleHoverDraw = () => {
+    const next = !hoverDraw;
+    setHoverDraw(next);
+    try {
+      localStorage.setItem("ownboard:hoverDraw", next ? "1" : "0");
+    } catch {
+      // storage unavailable
+    }
+    if (next) {
+      apiRef.current?.setActiveTool({ type: "freedraw" });
+      setToast("Hover draw on — glide on the pad to draw, click to stop the stroke");
+    } else {
+      endHoverStroke();
+      setToast("Hover draw off");
+    }
+  };
+
+  useEffect(() => {
+    if (!hoverDraw) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") endHoverStroke();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hoverDraw, endHoverStroke]);
 
   // --- Scene library (unlimited scenes & folders, saved on this server) ---
 
@@ -610,6 +817,7 @@ export default function App() {
         onPointerMove={handleCanvasPointerMove}
         onPointerUp={endCanvasPan}
         onPointerCancel={endCanvasPan}
+        onPointerLeave={endHoverStroke}
       >
         {excal ? (
           <excal.Excalidraw
@@ -706,6 +914,10 @@ export default function App() {
 
             <excal.MainMenu.Item className="menu-sync-view" onSelect={toggleViewSync}>
               Sync view: {viewSync ? "On" : "Off"}
+            </excal.MainMenu.Item>
+
+            <excal.MainMenu.Item className="menu-hover-draw" onSelect={toggleHoverDraw}>
+              Hover draw: {hoverDraw ? "On" : "Off"}
             </excal.MainMenu.Item>
 
             <excal.MainMenu.Item className="menu-fullscreen" onSelect={toggleFullscreen}>

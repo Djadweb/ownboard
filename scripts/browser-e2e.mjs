@@ -235,6 +235,49 @@ try {
     { timeout: 10000 },
   );
 
+  // Hover draw: gliding with NO button pressed draws (trackpad-as-tablet).
+  const countFreedrawPoints = () => {
+    const raw = JSON.parse(fs.readFileSync(ROOM_FILE, "utf8"));
+    const savedRoom = decryptJSON(raw, encryptionKey);
+    return (savedRoom?.elements || [])
+      .filter((entry) => entry.type === "freedraw")
+      .reduce((total, entry) => total + (entry.points?.length || 0), 0);
+  };
+  const beforeHoverPoints = countFreedrawPoints();
+  await openMenu(pageA);
+  await pageA.click(".menu-hover-draw");
+  await pageA.waitForTimeout(400);
+  const hoverHashB = await pageB.evaluate(HASH);
+  await pageA.mouse.move(panCx - 220, panCy - 60);
+  await pageA.mouse.move(panCx - 40, panCy + 50, { steps: 10 });
+  await pageA.mouse.move(panCx + 180, panCy - 40, { steps: 10 });
+  await pageB.waitForFunction(
+    `(() => { const h = ${HASH}; return h !== ${hoverHashB}; })()`,
+    null,
+    { timeout: 10000 },
+  );
+  for (let i = 0; i < 20 && countFreedrawPoints() <= beforeHoverPoints + 2; i++) {
+    await pageA.waitForTimeout(250);
+  }
+  assert.ok(
+    countFreedrawPoints() > beforeHoverPoints + 2,
+    "hover glide should create persisted freehand points",
+  );
+
+  // Toggling off stops hover drawing (baseline taken after the toggle).
+  await openMenu(pageA);
+  await pageA.click(".menu-hover-draw");
+  await pageA.waitForTimeout(1500);
+  const pointsAfterOff = countFreedrawPoints();
+  await pageA.mouse.move(panCx - 200, panCy + 80);
+  await pageA.mouse.move(panCx + 200, panCy - 80, { steps: 12 });
+  await pageA.waitForTimeout(1500);
+  assert.equal(
+    countFreedrawPoints(),
+    pointsAfterOff,
+    "gliding with hover draw off should not add points",
+  );
+
   // View sync is on by default: zooming on A must move B with no toggle.
   const beforeSync = await pageB.evaluate(HASH);
   await pageA.click('[aria-label="Zoom out"]');
@@ -371,7 +414,7 @@ try {
   await mobile.close();
 
   console.log(
-    `PASS: live scene sync (${saved.elements.length} element persisted), right-click guard + overlay + right-drag pan, default view sync, menu-based sync toggle, scenes & folders dashboard (desktop + phone), desktop fullscreen`,
+    `PASS: live scene sync (${saved.elements.length} element persisted), right-click guard + overlay + right-drag pan, hover draw (trackpad glide), default view sync, menu-based sync toggle, scenes & folders dashboard (desktop + phone), desktop fullscreen`,
   );
 } catch (error) {
   failed = true;
