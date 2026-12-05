@@ -35,6 +35,39 @@ body {
   height: 100% !important;
 }
 
+.editor-loading {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 12px;
+  height: 100%;
+  color: #55555f;
+  font-size: 14px;
+}
+
+.editor-loading-mark {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: #6965db;
+  color: #fff;
+  font-size: 26px;
+  font-weight: 800;
+  animation: editor-loading-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes editor-loading-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
 .app.panning canvas {
   cursor: grabbing !important;
 }

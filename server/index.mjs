@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import compression from "compression";
 import { WebSocketServer, WebSocket } from "ws";
+import { Worker } from "node:worker_threads";
+import { decode as msgpackDecode, encode as msgpackEncode } from "@msgpack/msgpack";
 import { loadOrCreateKey, encryptJSON, decryptJSON } from "./crypto.mjs";
 import { LibraryStore } from "./library.mjs";
 import { registerMcp } from "./mcp.mjs";
@@ -68,7 +70,93 @@ class RoomStore {
     this.timers = new Map();
     this.onSave = null; // (id, updatedAt) => void — wired to the library index
     this.isDeleted = null; // (id) => boolean — wired to the library index
+    this.saveWorker = null;
+    this.saveSeq = 0;
+    this.pendingSaves = new Map(); // seq -> { id, updatedAt, resolve }
     fs.mkdirSync(dir, { recursive: true });
+    this.startSaveWorker();
+  }
+
+  startSaveWorker() {
+    if (!this.key) return;
+    try {
+      this.saveWorker = new Worker(new URL("./saveWorker.mjs", import.meta.url));
+      this.saveWorker.on("message", (message) => this.handleSaveAck(message));
+      this.saveWorker.on("error", (error) => {
+        console.error("[store] save worker failed, falling back to sync saves:", error.message);
+        this.saveWorker = null;
+        this.failPendingSaves();
+      });
+      this.saveWorker.postMessage({ type: "init", keyHex: this.key.toString("hex") });
+    } catch (error) {
+      console.error("[store] could not start save worker, using sync saves:", error.message);
+      this.saveWorker = null;
+    }
+  }
+
+  handleSaveAck(message) {
+    if (message?.type !== "saved") return;
+    const pending = this.pendingSaves.get(message.seq);
+    if (!pending) return;
+    this.pendingSaves.delete(message.seq);
+    if (message.ok) {
+      this.onSave?.(pending.id, pending.updatedAt);
+      broadcastSaved(pending.id, pending.updatedAt);
+    } else {
+      console.error(`[store] worker save ${pending.id} failed: ${message.error}; retrying sync`);
+      this.writeSync(pending.id);
+    }
+    pending.resolve();
+  }
+
+  failPendingSaves() {
+    for (const pending of this.pendingSaves.values()) {
+      this.writeSync(pending.id);
+      pending.resolve();
+    }
+    this.pendingSaves.clear();
+  }
+
+  snapshot(id) {
+    const room = this.rooms.get(id);
+    if (!room) return null;
+    return {
+      elements: [...room.elements.values()],
+      files: { ...room.files },
+      viewport: room.viewport ? { ...room.viewport } : null,
+      updatedAt: room.updatedAt,
+    };
+  }
+
+  writeSync(id) {
+    const snapshot = this.snapshot(id);
+    if (!snapshot) return;
+    try {
+      const target = this.file(id);
+      const tmp = `${target}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(encryptJSON(snapshot, this.key)));
+      fs.renameSync(tmp, target);
+      this.onSave?.(id, snapshot.updatedAt);
+      broadcastSaved(id, snapshot.updatedAt);
+    } catch (error) {
+      console.error(`[store] save ${id}:`, error.message);
+    }
+  }
+
+  async flushAsync(timeoutMs = 3000) {
+    const pending = [...this.rooms.keys()].map((id) => this.save(id));
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+    if (this.saveWorker) {
+      try {
+        await this.saveWorker.terminate();
+      } catch {
+        // already gone
+      }
+      this.saveWorker = null;
+    }
   }
 
   file(id) {
@@ -120,8 +208,11 @@ class RoomStore {
    * Merge a delta (only changed elements/files) into the room.
    * Per-element conflict rule matches the clients: higher version wins,
    * ties go to the lower versionNonce. Tombstones are kept.
+   * Freehand appends are applied only when the stored point count matches
+   * the sender's startIndex exactly; otherwise they are skipped and the
+   * sender's periodic full resync heals any divergence.
    */
-  setDelta(id, deltaElements, deltaFiles) {
+  setDelta(id, deltaElements, deltaFiles, pointsAppends = []) {
     if (this.isDeleted?.(id)) return 0;
     const room = this.get(id);
     for (const element of deltaElements) {
@@ -152,6 +243,55 @@ class RoomStore {
         }
       }
     }
+    for (const append of Array.isArray(pointsAppends) ? pointsAppends : []) {
+      if (!append || typeof append !== "object") continue;
+      const { id: elementId, startIndex, points, pressures, version, versionNonce } = append;
+      if (
+        typeof elementId !== "string" ||
+        !Number.isInteger(startIndex) ||
+        startIndex < 0 ||
+        !Array.isArray(points) ||
+        points.length === 0 ||
+        points.length > 10000 ||
+        !Number.isFinite(version) ||
+        !Number.isFinite(versionNonce)
+      ) {
+        continue;
+      }
+      if (
+        !points.every(
+          (point) =>
+            Array.isArray(point) &&
+            point.length >= 2 &&
+            Number.isFinite(point[0]) &&
+            Number.isFinite(point[1]),
+        )
+      ) {
+        continue;
+      }
+      const existing = room.elements.get(elementId);
+      if (!existing || existing.type !== "freedraw" || existing.isDeleted) continue;
+      const existingPoints = Array.isArray(existing.points) ? existing.points : [];
+      if (existingPoints.length !== startIndex) continue;
+      if (version <= existing.version) continue;
+      const numOr = (value, fallback) => (Number.isFinite(value) ? value : fallback);
+      room.elements.set(elementId, {
+        ...existing,
+        points: [...existingPoints, ...points],
+        pressures: [
+          ...(Array.isArray(existing.pressures) ? existing.pressures : []),
+          ...(Array.isArray(pressures) ? pressures.filter((n) => Number.isFinite(n)) : []),
+        ],
+        x: numOr(append.x, existing.x),
+        y: numOr(append.y, existing.y),
+        width: numOr(append.width, existing.width),
+        height: numOr(append.height, existing.height),
+        angle: numOr(append.angle, existing.angle),
+        version,
+        versionNonce,
+        updated: numOr(append.updated, Date.now()),
+      });
+    }
     room.updatedAt = Date.now();
     this.scheduleSave(id);
     return room.updatedAt;
@@ -166,28 +306,38 @@ class RoomStore {
     this.scheduleSave(id, 1500);
   }
 
+  /**
+   * Persist a room snapshot. With a save worker, encryption + disk I/O happen
+   * off the main thread and the returned promise resolves on ack; without
+   * one, this writes synchronously. Callback order (onSave, then the
+   * "saved" broadcast) matches the previous synchronous behavior.
+   */
   save(id) {
     const room = this.rooms.get(id);
-    if (!room) return;
-    const target = this.file(id);
-    const tmp = `${target}.${process.pid}.tmp`;
-    try {
-      const payload = encryptJSON(
-        {
-          elements: [...room.elements.values()],
-          files: room.files,
-          viewport: room.viewport,
-          updatedAt: room.updatedAt,
-        },
-        this.key,
-      );
-      fs.writeFileSync(tmp, JSON.stringify(payload));
-      fs.renameSync(tmp, target);
-      this.onSave?.(id, room.updatedAt);
-      broadcastSaved(id, room.updatedAt);
-    } catch (error) {
-      console.error(`[store] save ${id}:`, error.message);
+    if (!room) return Promise.resolve();
+    if (!this.saveWorker) {
+      this.writeSync(id);
+      return Promise.resolve();
     }
+    const snapshot = this.snapshot(id);
+    const seq = ++this.saveSeq;
+    return new Promise((resolve) => {
+      this.pendingSaves.set(seq, { id, updatedAt: snapshot.updatedAt, resolve });
+      try {
+        this.saveWorker.postMessage({
+          type: "save",
+          seq,
+          id,
+          target: this.file(id),
+          payload: snapshot,
+        });
+      } catch (error) {
+        this.pendingSaves.delete(seq);
+        console.error(`[store] posting save ${id} failed, writing sync:`, error.message);
+        this.writeSync(id);
+        resolve();
+      }
+    });
   }
 
   /** Element count without forcing the room into memory. */
@@ -216,7 +366,7 @@ class RoomStore {
   }
 
   flush() {
-    for (const id of [...this.rooms.keys()]) this.save(id);
+    for (const id of [...this.rooms.keys()]) void this.save(id);
   }
 }
 
@@ -225,18 +375,27 @@ const store = new RoomStore(DATA_DIR, encryptionKey);
 const library = new LibraryStore(DATA_ROOT, DATA_DIR, store);
 store.onSave = (id, at) => library.touchScene(id, at);
 store.isDeleted = (id) => library.isDeleted(id);
-const clients = new Map(); // ws -> { roomId, user, lastCursorAt }
+const clients = new Map(); // ws -> { roomId, user, lastCursorAt, binary }
 
 const send = (ws, message) => {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(clients.get(ws)?.binary ? msgpackEncode(message) : JSON.stringify(message));
+  }
 };
 
 const broadcast = (roomId, message, except) => {
   if (!roomId) return;
-  const payload = JSON.stringify(message);
+  let jsonPayload = null;
+  let binaryPayload = null;
   for (const [ws, client] of clients) {
     if (client.roomId === roomId && ws !== except && ws.readyState === WebSocket.OPEN) {
-      ws.send(payload);
+      if (client.binary) {
+        binaryPayload ??= msgpackEncode(message);
+        ws.send(binaryPayload);
+      } else {
+        jsonPayload ??= JSON.stringify(message);
+        ws.send(jsonPayload);
+      }
     }
   }
 };
@@ -486,17 +645,22 @@ server.on("upgrade", (req, socket, head) => {
 
 wss.on("connection", (ws) => {
   ws.isAlive = true;
-  clients.set(ws, { roomId: null, user: null, lastCursorAt: 0 });
+  clients.set(ws, { roomId: null, user: null, lastCursorAt: 0, binary: false });
 
   ws.on("pong", () => {
     ws.isAlive = true;
   });
 
   ws.on("message", (raw, isBinary) => {
-    if (isBinary) return;
     let msg;
     try {
-      msg = JSON.parse(raw.toString());
+      if (isBinary) {
+        msg = msgpackDecode(new Uint8Array(raw));
+        const entry = clients.get(ws);
+        if (entry) entry.binary = true;
+      } else {
+        msg = JSON.parse(raw.toString());
+      }
     } catch {
       return;
     }
@@ -572,10 +736,13 @@ wss.on("connection", (ws) => {
         if (!elements) return;
         const files =
           msg.files && typeof msg.files === "object" && !Array.isArray(msg.files) ? msg.files : {};
-        const at = store.setDelta(client.roomId, elements, files);
+        const pointsAppends = Array.isArray(msg.pointsAppends)
+          ? msg.pointsAppends.slice(0, 5000)
+          : [];
+        const at = store.setDelta(client.roomId, elements, files, pointsAppends);
         broadcast(
           client.roomId,
-          { type: "scene", elements, files, from: client.user.id, at },
+          { type: "scene", elements, files, pointsAppends, from: client.user.id, at },
           ws,
         );
         send(ws, { type: "ack", roomId: client.roomId, at });
@@ -652,11 +819,15 @@ const heartbeat = setInterval(() => {
 }, 30_000);
 heartbeat.unref?.();
 
-function shutdown() {
-  store.flush();
+async function shutdown() {
+  clearInterval(stopWatcher);
+  try {
+    await store.flushAsync(3000);
+  } catch (error) {
+    console.error("[ownboard] flush on shutdown failed:", error.message);
+  }
   library.save();
   clearInterval(heartbeat);
-  clearInterval(stopWatcher);
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();
 }

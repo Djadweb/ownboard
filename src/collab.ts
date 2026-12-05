@@ -1,4 +1,22 @@
-import { CaptureUpdateAction, reconcileElements, restoreElements } from "@excalidraw/excalidraw";
+import { decode as msgpackDecode, encode as msgpackEncode } from "@msgpack/msgpack";
+import { saveCachedScene } from "./sceneCache";
+
+// Excalidraw's runtime helpers are loaded lazily (same chunk as the editor
+// UI) so the app shell can paint before the editor bundle arrives. The
+// capture-update action for remote applies is the literal "never".
+type ExcalidrawUtils = {
+  reconcileElements: (...args: any[]) => any[];
+  restoreElements: (...args: any[]) => any[];
+};
+let excalidrawUtilsPromise: Promise<ExcalidrawUtils> | null = null;
+function loadExcalidrawUtils(): Promise<ExcalidrawUtils> {
+  excalidrawUtilsPromise ??= import("@excalidraw/excalidraw").then((module) => ({
+    reconcileElements: module.reconcileElements as ExcalidrawUtils["reconcileElements"],
+    restoreElements: module.restoreElements as ExcalidrawUtils["restoreElements"],
+  }));
+  return excalidrawUtilsPromise;
+}
+const NEVER_CAPTURE = "never" as never;
 import type {
   AppState,
   BinaryFiles,
@@ -35,7 +53,14 @@ type ServerMessage =
       deleted?: boolean;
     }
   | { type: "deleted"; roomId: string }
-  | { type: "scene"; elements: any[]; files: BinaryFiles; from: string; at: number }
+  | {
+      type: "scene";
+      elements: any[];
+      files: BinaryFiles;
+      pointsAppends?: any[];
+      from: string;
+      at: number;
+    }
   | ({ type: "cursor"; userId: string } & CursorState)
   | { type: "presence"; users: User[] }
   | ({ type: "viewport"; userId: string } & Viewport)
@@ -61,9 +86,19 @@ function pickWinner(a: any, b: any): any {
   return a.versionNonce <= b.versionNonce ? a : b;
 }
 
+/** True when `next` starts with every entry of `prev` (same references/values). */
+function isPrefix(prev: any[], next: any[]): boolean {
+  if (prev.length > next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (prev[i] !== next[i]) return false;
+  }
+  return true;
+}
+
 type PendingRemote = {
   elementsById: Map<string, any>;
   files: BinaryFiles;
+  pointsAppends: any[];
   initial: boolean;
   viewport: Viewport | null;
 };
@@ -74,6 +109,7 @@ type PendingRemote = {
  * Mirrors excalidraw.com's own collaboration design:
  *  - only elements whose version/nonce changed are sent (delta sync), with a
  *    full resync every 20s as a safety net — never the whole scene per frame
+ *  - freehand strokes send only newly appended points per frame
  *  - image files are sent once per id, never re-sent with every update
  *  - sends and applies are coalesced to one pass per animation frame
  *  - element.version / versionNonce decide conflicts (last writer wins)
@@ -97,8 +133,17 @@ export class CollabClient {
   // Delta-sync bookkeeping: what the server already has.
   private syncedVersions = new Map<string, string>();
   private sentFiles = new Set<string>();
+  // Last-sent points per freehand stroke, for append-only deltas.
+  private sentPoints = new Map<string, { points: any[]; pressures: any[] }>();
   private fullResyncTimer: number | null = null;
   private lastSavedMinute = -1;
+  private cacheTimer: number | null = null;
+  private pendingCache: {
+    roomId: string;
+    elements: any[];
+    files: BinaryFiles;
+    viewport: Viewport;
+  } | null = null;
 
   // One coalesced frame pipeline for sends, remote applies, cursors, viewport.
   private frameId: number | null = null;
@@ -131,6 +176,9 @@ export class CollabClient {
   attachApi(api: ExcalidrawImperativeAPI) {
     this.api = api;
     this.rebuildCollaborators();
+    // The init may have arrived before the lazy editor chunk loaded; retry
+    // applying it now that the API exists (otherwise `ready` never flips).
+    if (this.pendingRemote) this.scheduleFrame();
   }
 
   connect() {
@@ -141,6 +189,7 @@ export class CollabClient {
 
     this.callbacks.onStatus("connecting");
     const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
     this.ws = ws;
 
     ws.onopen = () => {
@@ -153,7 +202,10 @@ export class CollabClient {
       if (this.ws !== ws) return;
       let msg: ServerMessage;
       try {
-        msg = JSON.parse(event.data as string);
+        msg =
+          typeof event.data === "string"
+            ? JSON.parse(event.data)
+            : (msgpackDecode(new Uint8Array(event.data as ArrayBuffer)) as ServerMessage);
       } catch {
         return;
       }
@@ -166,6 +218,7 @@ export class CollabClient {
       // Stop marking local edits as synced while offline; they are re-merged
       // from Excalidraw's live scene when the socket comes back.
       this.ready = false;
+      this.sentPoints.clear();
       this.callbacks.onStatus("offline");
       if (!this.destroyed && !this.manualClose) this.scheduleReconnect();
       this.manualClose = false;
@@ -192,6 +245,7 @@ export class CollabClient {
     this.cursors.clear();
     this.syncedVersions.clear();
     this.sentFiles.clear();
+    this.sentPoints.clear();
     this.pendingRemote = null;
     this.sendDirty = false;
     this.collabDirty = false;
@@ -255,7 +309,9 @@ export class CollabClient {
   private send(message: unknown): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     try {
-      this.ws.send(JSON.stringify(message));
+      // Binary (MessagePack) on the wire: smaller and faster to parse than
+      // JSON for element payloads. The server replies in the same encoding.
+      this.ws.send(msgpackEncode(message));
       return true;
     } catch {
       return false;
@@ -286,6 +342,7 @@ export class CollabClient {
     if (this.viewportSendTimer !== null) window.clearTimeout(this.viewportSendTimer);
     if (this.viewportGuardTimer !== null) window.clearTimeout(this.viewportGuardTimer);
     if (this.fullResyncTimer !== null) window.clearTimeout(this.fullResyncTimer);
+    if (this.cacheTimer !== null) window.clearTimeout(this.cacheTimer);
     if (this.frameFallbackTimer !== null) window.clearTimeout(this.frameFallbackTimer);
     if (this.frameId !== null) window.cancelAnimationFrame(this.frameId);
     this.retryTimer = null;
@@ -313,19 +370,43 @@ export class CollabClient {
         window.clearTimeout(this.frameFallbackTimer);
         this.frameFallbackTimer = null;
       }
-      this.runFrame();
+      void this.runFrame();
     };
     this.frameId = window.requestAnimationFrame(run);
     // requestAnimationFrame pauses in hidden tabs; a timer guarantees progress.
     this.frameFallbackTimer = window.setTimeout(run, 60);
   }
 
-  private runFrame() {
+  private frameRunning = false;
+  private frameAgain = false;
+
+  private async runFrame() {
+    if (this.destroyed) return;
+    if (this.frameRunning) {
+      this.frameAgain = true;
+      return;
+    }
+    this.frameRunning = true;
+    try {
+      do {
+        this.frameAgain = false;
+        await this.runFrameOnce();
+      } while (this.frameAgain && !this.destroyed);
+    } catch (error) {
+      console.error("[collab] frame failed:", error);
+    } finally {
+      this.frameRunning = false;
+    }
+  }
+
+  private async runFrameOnce() {
     if (this.destroyed) return;
 
     // 1) Apply coalesced remote scene first, so the send below sees the
     //    post-merge scene and never echoes a winning remote copy back.
-    if (this.pendingRemote) {
+    //    If the editor API isn't attached yet (lazy chunk still loading),
+    //    leave the pending scene queued — attachApi reschedules the frame.
+    if (this.pendingRemote && this.api) {
       const pending = this.pendingRemote;
       this.pendingRemote = null;
       let viewport: Viewport | null = null;
@@ -335,7 +416,13 @@ export class CollabClient {
         viewport = this.lastRemoteViewport;
       }
       this.viewportDirty = false;
-      this.applyRemote([...pending.elementsById.values()], pending.files, pending.initial, viewport);
+      await this.applyRemote(
+        [...pending.elementsById.values()],
+        pending.files,
+        pending.initial,
+        viewport,
+        pending.pointsAppends,
+      );
     } else if (this.viewportDirty) {
       this.viewportDirty = false;
       if (this.viewSync && this.lastRemoteViewport) this.applyViewport(this.lastRemoteViewport);
@@ -375,6 +462,7 @@ export class CollabClient {
         // Seed delta bookkeeping from what the server already holds. Local
         // elements that differ will be sent as a delta after the merge.
         this.syncedVersions.clear();
+        this.sentPoints.clear();
         for (const element of msg.elements || []) {
           if (element?.id) this.syncedVersions.set(element.id, elementSig(element));
         }
@@ -387,6 +475,7 @@ export class CollabClient {
         this.pendingRemote = {
           elementsById,
           files: msg.files || {},
+          pointsAppends: [],
           initial: true,
           viewport: initialViewport,
         };
@@ -406,6 +495,7 @@ export class CollabClient {
           this.pendingRemote = {
             elementsById: new Map(),
             files: {},
+            pointsAppends: [],
             initial: false,
             viewport: null,
           };
@@ -414,6 +504,10 @@ export class CollabClient {
           if (!element?.id) continue;
           const queued = this.pendingRemote.elementsById.get(element.id);
           this.pendingRemote.elementsById.set(element.id, pickWinner(queued, element));
+        }
+        // Appends are order-sensitive: queue them in arrival order, never dedupe.
+        if (Array.isArray(msg.pointsAppends)) {
+          this.pendingRemote.pointsAppends.push(...msg.pointsAppends);
         }
         Object.assign(this.pendingRemote.files, msg.files || {});
         this.scheduleFrame();
@@ -458,11 +552,12 @@ export class CollabClient {
     }
   }
 
-  private applyRemote(
+  private async applyRemote(
     remoteScene: any[],
     files: BinaryFiles,
     initial: boolean,
     viewport?: Viewport | null,
+    pointsAppends: any[] = [],
   ) {
     const api = this.api;
     if (!api) return;
@@ -471,16 +566,56 @@ export class CollabClient {
     const localById = new Map<string, any>();
     for (const element of local) localById.set(element.id, element);
 
-    const hasRemote = remoteScene.length > 0 || Object.keys(files || {}).length > 0;
+    // Reconstruct freehand strokes from append-only deltas. The base point
+    // count (local element, or the init snapshot queued in this same batch)
+    // must match the sender's startIndex exactly; on any divergence we skip
+    // the append and let the periodic full resync heal the gap.
+    const remoteById = new Map<string, any>();
+    for (const element of remoteScene) {
+      if (element?.id) remoteById.set(element.id, element);
+    }
+    const reconstructed: any[] = [];
+    for (const append of pointsAppends) {
+      const baseElement = append?.id
+        ? (localById.get(append.id) ?? remoteById.get(append.id))
+        : undefined;
+      if (!baseElement || baseElement.type !== "freedraw" || baseElement.isDeleted) continue;
+      const basePoints = Array.isArray(baseElement.points) ? baseElement.points : [];
+      if (basePoints.length !== append.startIndex || !Array.isArray(append.points)) continue;
+      reconstructed.push({
+        ...baseElement,
+        points: [...basePoints, ...append.points],
+        pressures: [
+          ...(Array.isArray(baseElement.pressures) ? baseElement.pressures : []),
+          ...(Array.isArray(append.pressures) ? append.pressures : []),
+        ],
+        x: append.x ?? baseElement.x,
+        y: append.y ?? baseElement.y,
+        width: append.width ?? baseElement.width,
+        height: append.height ?? baseElement.height,
+        angle: append.angle ?? baseElement.angle,
+        version: append.version,
+        versionNonce: append.versionNonce,
+        updated: append.updated ?? baseElement.updated,
+      });
+    }
+
+    const effectiveRemote = reconstructed.length
+      ? [...remoteScene, ...reconstructed]
+      : remoteScene;
+    const hasRemote =
+      effectiveRemote.length > 0 || Object.keys(files || {}).length > 0;
     if (!hasRemote && !viewport) {
       if (initial) this.ready = true;
       return;
     }
 
-    const remote = hasRemote ? (restoreElements(remoteScene, local) as any[]) : [];
+    const utils = hasRemote ? await loadExcalidrawUtils() : null;
+    if (this.destroyed) return;
+    const remote = utils ? (utils.restoreElements(effectiveRemote, local) as any[]) : [];
     const merged = (
-      hasRemote
-        ? reconcileElements(local as never, remote as never, api.getAppState() as AppState)
+      utils
+        ? utils.reconcileElements(local as never, remote as never, api.getAppState() as AppState)
         : local
     ).filter((element) => (element as any).type !== "selection");
 
@@ -519,7 +654,7 @@ export class CollabClient {
             },
           }
         : {}),
-      captureUpdate: CaptureUpdateAction.NEVER,
+      captureUpdate: NEVER_CAPTURE,
     });
   }
 
@@ -578,13 +713,14 @@ export class CollabClient {
         scrollY: viewport.scrollY,
         zoom: { value: viewport.zoom as never },
       },
-      captureUpdate: CaptureUpdateAction.NEVER,
+      captureUpdate: NEVER_CAPTURE,
     });
   }
 
   /**
    * Send only what changed since the server last saw it: elements whose
    * version/nonce differ, plus image files the server doesn't have yet.
+   * Freehand strokes that only grew send just the appended points.
    * With `force`, every element goes out (the 20s safety resync).
    */
   private flushScene(force: boolean) {
@@ -597,32 +733,119 @@ export class CollabClient {
 
     const changed: any[] = [];
     const changedSigs: Array<[string, string]> = [];
+    const pointsAppends: any[] = [];
+    const pointsToMark: Array<[string, { points: any[]; pressures: any[] }]> = [];
     for (const element of elements) {
       const sig = elementSig(element);
-      if (force || this.syncedVersions.get(element.id) !== sig) {
+      if (!force && this.syncedVersions.get(element.id) === sig) continue;
+      changedSigs.push([element.id, sig]);
+
+      const points = Array.isArray(element.points) ? element.points : null;
+      const pressures = Array.isArray(element.pressures) ? element.pressures : [];
+      const prev = element.type === "freedraw" ? this.sentPoints.get(element.id) : undefined;
+      const canAppend =
+        !force &&
+        prev &&
+        element.type === "freedraw" &&
+        !element.isDeleted &&
+        points &&
+        points.length > prev.points.length &&
+        isPrefix(prev.points, points) &&
+        isPrefix(prev.pressures, pressures);
+
+      if (canAppend) {
+        pointsAppends.push({
+          id: element.id,
+          startIndex: prev.points.length,
+          points: points.slice(prev.points.length),
+          pressures: pressures.slice(prev.pressures.length),
+          x: element.x,
+          y: element.y,
+          width: element.width,
+          height: element.height,
+          angle: element.angle,
+          version: element.version,
+          versionNonce: element.versionNonce,
+          updated: element.updated,
+        });
+      } else {
         changed.push(element);
-        changedSigs.push([element.id, sig]);
+      }
+      if (element.type === "freedraw") {
+        pointsToMark.push([
+          element.id,
+          { points: points || [], pressures },
+        ]);
       }
     }
 
     const files: BinaryFiles = {};
     const fileIds: string[] = [];
+    const cacheFiles: BinaryFiles = {};
     const allFiles = api.getFiles();
     for (const element of elements) {
       if (element.type !== "image" || element.isDeleted || !element.fileId) continue;
       const id = element.fileId as string;
+      if (allFiles[id]) cacheFiles[id] = allFiles[id];
       if (!this.sentFiles.has(id) && allFiles[id] && !files[id]) {
         files[id] = allFiles[id];
         fileIds.push(id);
       }
     }
 
-    if (!changed.length && !fileIds.length) return;
+    // Keep the instant-open cache current (trailing 1s, off the hot path).
+    this.scheduleSceneCache(elements, cacheFiles);
 
-    if (!this.send({ type: "scene", elements: changed, files })) return;
+    if (!changed.length && !pointsAppends.length && !fileIds.length) return;
+
+    if (
+      !this.send({
+        type: "scene",
+        elements: changed,
+        files,
+        ...(pointsAppends.length ? { pointsAppends } : {}),
+      })
+    ) {
+      return;
+    }
     for (const [id, sig] of changedSigs) this.syncedVersions.set(id, sig);
     for (const id of fileIds) this.sentFiles.add(id);
+    for (const [id, snapshot] of pointsToMark) this.sentPoints.set(id, snapshot);
+    // Forget strokes that were deleted in this flush.
+    for (const element of changed) {
+      if (element.isDeleted) this.sentPoints.delete(element.id);
+    }
     this.scheduleFullResync();
+  }
+
+  private scheduleSceneCache(elements: any[], files: BinaryFiles) {
+    const api = this.api;
+    if (!api || this.destroyed) return;
+    const state = api.getAppState();
+    this.pendingCache = {
+      roomId: this.roomId,
+      elements,
+      files,
+      viewport: {
+        scrollX: state.scrollX,
+        scrollY: state.scrollY,
+        zoom: state.zoom?.value ?? 1,
+      },
+    };
+    if (this.cacheTimer !== null) window.clearTimeout(this.cacheTimer);
+    this.cacheTimer = window.setTimeout(() => {
+      this.cacheTimer = null;
+      const pending = this.pendingCache;
+      this.pendingCache = null;
+      if (pending && !this.destroyed) {
+        void saveCachedScene(pending.roomId, {
+          elements: pending.elements,
+          files: pending.files,
+          viewport: pending.viewport,
+          savedAt: Date.now(),
+        });
+      }
+    }, 1000);
   }
 
   private scheduleFullResync() {

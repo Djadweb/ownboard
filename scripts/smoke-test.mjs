@@ -133,6 +133,64 @@ try {
   assert.equal(delta.elements.length, 1, "delta should contain only the changed element");
   assert.equal(delta.elements[0].x, 999, "B should receive the moved element");
 
+  // Freehand append delta: full stroke first, then only the new point.
+  const stroke = {
+    ...element,
+    id: "stroke-1",
+    type: "freedraw",
+    x: 0,
+    y: 0,
+    width: 10,
+    height: 10,
+    points: [
+      [0, 0],
+      [10, 10],
+    ],
+    pressures: [0.5, 0.5],
+    simulatePressure: true,
+    lastCommittedPoint: null,
+    version: 1,
+    versionNonce: 11,
+  };
+  const strokeOnB = waitFor(b.ws, "scene");
+  a.ws.send(JSON.stringify({ type: "scene", elements: [stroke], files: {} }));
+  await strokeOnB;
+
+  const strokeAppend = {
+    id: "stroke-1",
+    startIndex: 2,
+    points: [[20, 20]],
+    pressures: [0.6],
+    x: 0,
+    y: 0,
+    width: 20,
+    height: 20,
+    angle: 0,
+    version: 2,
+    versionNonce: 12,
+    updated: 2,
+  };
+  const appendOnB = waitFor(b.ws, "scene");
+  a.ws.send(
+    JSON.stringify({ type: "scene", elements: [], files: {}, pointsAppends: [strokeAppend] }),
+  );
+  const appendMsg = await appendOnB;
+  assert.equal(appendMsg.pointsAppends?.length, 1, "B should receive the points append");
+  assert.equal(appendMsg.pointsAppends[0].startIndex, 2);
+  assert.equal(appendMsg.pointsAppends[0].points[0][0], 20);
+
+  // A mismatched append (wrong startIndex) must be ignored by the store.
+  const badAppendOnB = waitFor(b.ws, "scene");
+  a.ws.send(
+    JSON.stringify({
+      type: "scene",
+      elements: [],
+      files: {},
+      pointsAppends: [{ ...strokeAppend, startIndex: 99, points: [[99, 99]], version: 3, versionNonce: 13 }],
+    }),
+  );
+  await badAppendOnB;
+
   const cursorOnB = waitFor(b.ws, "cursor");
   a.ws.send(
     JSON.stringify({
@@ -157,15 +215,21 @@ try {
   assert.equal(rawSaved.__enc, "aes256gcm:v1", "saved scene should be encrypted at rest");
   const encryptionKey = loadOrCreateKey(path.join(DATA_DIR, "server.key"));
   const saved = decryptJSON(rawSaved, encryptionKey);
-  assert.equal(saved.elements.length, 1, "merged scene should contain exactly the one element");
-  assert.equal(saved.elements[0].id, element.id, "scene should be persisted to disk");
-  assert.equal(saved.elements[0].x, 999, "persisted scene should contain the delta update");
+  assert.equal(saved.elements.length, 2, "merged scene should contain the rectangle and the stroke");
+  const savedRect = saved.elements.find((entry) => entry.id === element.id);
+  assert.ok(savedRect, "scene should be persisted to disk");
+  assert.equal(savedRect.x, 999, "persisted scene should contain the delta update");
+  const savedStroke = saved.elements.find((entry) => entry.id === "stroke-1");
+  assert.equal(savedStroke?.points?.length, 3, "persisted stroke should include appended points only");
+  assert.equal(savedStroke?.points?.[2]?.[0], 20, "appended point should be persisted");
   assert.equal(saved.files["img-smoke"]?.id, "img-smoke", "image file should be persisted once");
   assert.equal(saved.viewport.scrollX, 123.5, "viewport should be persisted to disk");
 
   const late = await connect({ id: "tablet", name: "Tablet", color: { background: "#2f9e44", stroke: "#fff" } });
   assert.equal(late.init.elements[0].id, element.id, "late joiner should get the saved scene");
   assert.equal(late.init.elements[0].x, 999, "late joiner should get the merged delta");
+  const lateStroke = late.init.elements.find((entry) => entry.id === "stroke-1");
+  assert.equal(lateStroke?.points?.length, 3, "late joiner should get the appended stroke (bad append ignored)");
   assert.equal(late.init.files["img-smoke"]?.id, "img-smoke", "late joiner should get stored files");
   assert.equal(late.init.viewport.zoom, 1.5, "late joiner should get the shared viewport");
 

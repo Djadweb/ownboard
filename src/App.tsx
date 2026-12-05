@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { CaptureUpdateAction, Excalidraw, MainMenu } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { CollabClient, type ConnectionStatus, type User } from "./collab";
+import { loadCachedScene } from "./sceneCache";
+
+// The editor runtime (and its menu) is code-split: the app shell paints
+// first, then the Excalidraw chunk loads. Type-only usage costs nothing.
+type ExcalidrawModule = typeof import("@excalidraw/excalidraw");
 import "./styles.css";
 
 const DEFAULT_ROOM = "main";
@@ -86,6 +90,41 @@ type LibraryScene = {
 
 export default function App() {
   const [roomId, setRoomId] = useState(readRoom);
+  // Paint the last-seen scene from the local cache instantly, then let the
+  // server's init reconcile it (delta bookkeeping is seeded from the init).
+  const [initialData] = useState(() =>
+    loadCachedScene(readRoom())
+      .then((cached) =>
+        cached
+          ? ({
+              elements: cached.elements,
+              files: cached.files,
+              appState: {
+                scrollX: cached.viewport?.scrollX ?? 0,
+                scrollY: cached.viewport?.scrollY ?? 0,
+                zoom: { value: cached.viewport?.zoom ?? 1 },
+              },
+            } as any)
+          : null,
+      )
+      .catch(() => null),
+  );
+  const [excal, setExcal] = useState<ExcalidrawModule | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void import("@excalidraw/excalidraw")
+      .then((module) => {
+        if (alive) setExcal(() => module);
+      })
+      .catch(() => {
+        // Chunk failed to load (e.g. mid-deploy): a reload fetches fresh
+        // fingerprinted assets because the shell is never cached.
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
   const [roomInput, setRoomInput] = useState(roomId);
   const [user, setUser] = useState(loadUser);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
@@ -405,7 +444,7 @@ export default function App() {
         scrollY: pan.scrollY + (event.clientY - pan.startY) / pan.zoom,
         zoom: { value: pan.zoom as never },
       },
-      captureUpdate: CaptureUpdateAction.NEVER,
+      captureUpdate: "never" as never,
     });
   };
 
@@ -572,14 +611,16 @@ export default function App() {
         onPointerUp={endCanvasPan}
         onPointerCancel={endCanvasPan}
       >
-        <Excalidraw
-          excalidrawAPI={handleApi}
-          onChange={handleChange}
-          onPointerUpdate={handlePointer}
-          isCollaborating={status === "live"}
-        >
-          <MainMenu>
-            <MainMenu.ItemCustom>
+        {excal ? (
+          <excal.Excalidraw
+            initialData={initialData}
+            excalidrawAPI={handleApi}
+            onChange={handleChange}
+            onPointerUpdate={handlePointer}
+            isCollaborating={status === "live"}
+          >
+          <excal.MainMenu>
+            <excal.MainMenu.ItemCustom>
               <div className="menu-brand-row">
                 <span className="menu-brand-mark">O</span>
                 <span className="menu-brand-text">
@@ -587,9 +628,9 @@ export default function App() {
                   <small>self-hosted canvas</small>
                 </span>
               </div>
-            </MainMenu.ItemCustom>
+            </excal.MainMenu.ItemCustom>
 
-            <MainMenu.ItemCustom>
+            <excal.MainMenu.ItemCustom>
               <div className="menu-status-row">
                 <span className={`dot ${status}`} />
                 <span>
@@ -601,9 +642,9 @@ export default function App() {
                   </span>
                 )}
               </div>
-            </MainMenu.ItemCustom>
+            </excal.MainMenu.ItemCustom>
 
-            <MainMenu.ItemCustom>
+            <excal.MainMenu.ItemCustom>
               <div className="menu-field-row">
                 <label className="menu-label" htmlFor="menu-room-input">
                   Room
@@ -645,9 +686,9 @@ export default function App() {
                   ＋
                 </button>
               </div>
-            </MainMenu.ItemCustom>
+            </excal.MainMenu.ItemCustom>
 
-            <MainMenu.ItemCustom>
+            <excal.MainMenu.ItemCustom>
               <div className="menu-field-row">
                 <label className="menu-label" htmlFor="menu-name-input">
                   Name
@@ -661,37 +702,43 @@ export default function App() {
                   onChange={(event) => setUser({ ...user, name: event.target.value })}
                 />
               </div>
-            </MainMenu.ItemCustom>
+            </excal.MainMenu.ItemCustom>
 
-            <MainMenu.Item className="menu-sync-view" onSelect={toggleViewSync}>
+            <excal.MainMenu.Item className="menu-sync-view" onSelect={toggleViewSync}>
               Sync view: {viewSync ? "On" : "Off"}
-            </MainMenu.Item>
+            </excal.MainMenu.Item>
 
-            <MainMenu.Item className="menu-fullscreen" onSelect={toggleFullscreen}>
+            <excal.MainMenu.Item className="menu-fullscreen" onSelect={toggleFullscreen}>
               {isFullscreen ? "Exit full screen" : "Full screen"}
-            </MainMenu.Item>
+            </excal.MainMenu.Item>
 
-            <MainMenu.Item className="menu-share" onSelect={copyLink}>
+            <excal.MainMenu.Item className="menu-share" onSelect={copyLink}>
               Share room link
-            </MainMenu.Item>
+            </excal.MainMenu.Item>
 
-            <MainMenu.Item className="menu-library" onSelect={() => setLibraryOpen(true)}>
+            <excal.MainMenu.Item className="menu-library" onSelect={() => setLibraryOpen(true)}>
               Scenes &amp; folders
-            </MainMenu.Item>
+            </excal.MainMenu.Item>
 
-            <MainMenu.Separator />
+            <excal.MainMenu.Separator />
 
-            <MainMenu.DefaultItems.LoadScene />
-            <MainMenu.DefaultItems.Export />
-            <MainMenu.DefaultItems.SaveToActiveFile />
-            <MainMenu.DefaultItems.SaveAsImage />
-            <MainMenu.DefaultItems.SearchMenu />
-            <MainMenu.DefaultItems.Help />
-            <MainMenu.DefaultItems.ClearCanvas />
-            <MainMenu.DefaultItems.ToggleTheme />
-            <MainMenu.DefaultItems.ChangeCanvasBackground />
-          </MainMenu>
-        </Excalidraw>
+            <excal.MainMenu.DefaultItems.LoadScene />
+            <excal.MainMenu.DefaultItems.Export />
+            <excal.MainMenu.DefaultItems.SaveToActiveFile />
+            <excal.MainMenu.DefaultItems.SaveAsImage />
+            <excal.MainMenu.DefaultItems.SearchMenu />
+            <excal.MainMenu.DefaultItems.Help />
+            <excal.MainMenu.DefaultItems.ClearCanvas />
+            <excal.MainMenu.DefaultItems.ToggleTheme />
+            <excal.MainMenu.DefaultItems.ChangeCanvasBackground />
+          </excal.MainMenu>
+          </excal.Excalidraw>
+        ) : (
+          <div className="editor-loading" role="status">
+            <div className="editor-loading-mark">O</div>
+            <p>Loading Ownboard…</p>
+          </div>
+        )}
       </main>
 
       {libraryOpen && (

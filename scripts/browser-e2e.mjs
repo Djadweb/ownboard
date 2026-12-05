@@ -102,6 +102,7 @@ try {
   );
 
   await pageA.waitForTimeout(800);
+  for (let i = 0; i < 50 && !fs.existsSync(ROOM_FILE); i++) await pageA.waitForTimeout(100);
   assert.ok(fs.existsSync(ROOM_FILE), "room should be persisted to disk");
   const encryptionKey = loadOrCreateKey(path.join(process.cwd(), "data", "server.key"));
   const saved = decryptJSON(JSON.parse(fs.readFileSync(ROOM_FILE, "utf8")), encryptionKey);
@@ -189,6 +190,48 @@ try {
   await pageB.waitForFunction(
     `(() => { const h = ${HASH}; return h !== ${panHashB}; })()`,
     null,
+    { timeout: 10000 },
+  );
+
+  // Freehand stroke: append-only point deltas must reconstruct on B too.
+  const strokeHashB = await pageB.evaluate(HASH);
+  await pageA.click('[data-testid="toolbar-freedraw"]', { force: true });
+  const strokeBox = await pageA.locator("canvas.excalidraw__canvas.interactive").boundingBox();
+  const sx = strokeBox.x + strokeBox.width / 2;
+  const sy = strokeBox.y + strokeBox.height / 2;
+  await pageA.mouse.move(sx - 180, sy - 60);
+  await pageA.mouse.down();
+  await pageA.mouse.move(sx - 60, sy + 40, { steps: 10 });
+  await pageA.mouse.move(sx + 80, sy - 50, { steps: 10 });
+  await pageA.mouse.move(sx + 190, sy + 30, { steps: 10 });
+  await pageA.mouse.up();
+  await pageB.waitForFunction(
+    `(() => { const h = ${HASH}; return h !== ${strokeHashB}; })()`,
+    null,
+    { timeout: 10000 },
+  );
+
+  // The local IndexedDB cache (instant reopen) should hold this scene.
+  await pageA.waitForFunction(
+    async (room) =>
+      await new Promise((resolve) => {
+        const request = indexedDB.open("ownboard-cache", 1);
+        request.onupgradeneeded = () => resolve(false);
+        request.onerror = () => resolve(false);
+        request.onsuccess = () => {
+          try {
+            const get = request.result
+              .transaction("scenes", "readonly")
+              .objectStore("scenes")
+              .get(room);
+            get.onsuccess = () => resolve((get.result?.elements?.length || 0) >= 2);
+            get.onerror = () => resolve(false);
+          } catch {
+            resolve(false);
+          }
+        };
+      }),
+    ROOM,
     { timeout: 10000 },
   );
 

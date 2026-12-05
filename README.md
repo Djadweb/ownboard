@@ -21,7 +21,7 @@ No cloud account. No third-party sync service. Your drawings stay on the server 
 | | |
 | --- | --- |
 | **Real-time canvas** | Full Excalidraw editor: shapes, arrows, freehand, text, images, frames, libraries, dark mode. |
-| **Delta sync** | Only changed elements and not-yet-sent images travel over the WebSocket. A full resync runs every 20 s as a safety net. |
+| **Delta sync** | Only changed elements travel over the WebSocket (MessagePack-encoded); freehand strokes send only newly appended points. A full resync runs every 20 s as a safety net. |
 | **Shared view** | Pan or zoom on any device and the others follow. Toggle **Sync view** off for independent navigation. |
 | **Scenes & folders** | Unlimited scenes, folders, rename/move/delete, element counts, and a dashboard in the ☰ menu. |
 | **Encrypted storage** | Scene files are AES-256-GCM encrypted at rest. Library metadata (names/folders) is plain JSON. |
@@ -184,12 +184,12 @@ The same operations are available as REST under `/api/library`, `/api/scenes`, a
 
 ## How sync works
 
-1. Every editor change calls `onChange`. Sends and applies are coalesced to one pass per animation frame.
-2. Only elements whose `version`/`versionNonce` differ from what the server has are sent, plus image files that have not been sent yet. A full resync runs every 20 seconds.
+1. Every editor change calls `onChange`. Sends and applies are coalesced to one pass per animation frame, and the editor bundle itself is lazy-loaded after the app shell paints.
+2. Only elements whose `version`/`versionNonce` differ from what the server has are sent (MessagePack-encoded), plus image files that have not been sent yet. Freehand strokes that only grew send just the appended points. A full resync runs every 20 seconds. The last-seen scene per room is cached in IndexedDB so reopening paints instantly before reconciling.
 3. The relay merges each delta per element: higher `version` wins; ties go to the lower `versionNonce`. Deletions are tombstones, so they propagate instead of resurrecting.
 4. Receivers restore and reconcile with Excalidraw's own `reconcileElements()`. Remote updates use `CaptureUpdateAction.NEVER`, so they never enter your undo history.
 5. Cursors use `onPointerUpdate` at ~30 fps. Pan/zoom is throttled to ~16 fps with a trailing send and an echo guard.
-6. Room saves are debounced (250 ms for scenes, 1.5 s for viewport-only changes) and written atomically.
+6. Room saves are debounced (250 ms for scenes, 1.5 s for viewport-only changes), encrypted and written atomically on a worker thread so saving never blocks sync.
 
 Conflict resolution is last-writer-wins per element. There is no CRDT per-character text merge.
 
@@ -216,7 +216,7 @@ npm run test:browser # real-browser test (needs a running server)
 
 `npm test` starts temporary servers and verifies delta sync, persistence, library/folder CRUD, encrypted storage with legacy migration and restart survival, MCP tools, and access-code protection.
 
-`npm run test:browser` drives an installed Chrome/Edge against a running server. Set `BROWSER_PATH` if it cannot find one and `BASE_URL` to change the target. It covers live drawing sync, view sync, the right-click guard + right-drag pan, the scenes dashboard on desktop and phone, and desktop fullscreen.
+`npm run test:browser` drives an installed Chrome/Edge against a running server. Set `BROWSER_PATH` if it cannot find one and `BASE_URL` to change the target. It covers live drawing sync (including freehand append deltas and the IndexedDB reopen cache), view sync, the right-click guard + right-drag pan, the scenes dashboard on desktop and phone, and desktop fullscreen.
 
 CI (GitHub Actions) runs `npm ci`, `npm run build`, and `npm test` on every push.
 
